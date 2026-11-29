@@ -736,7 +736,7 @@ def _im_sess_samples(df, rois, x, y, hue, hue_order, roi_col, subject_col, popme
                     yield key, a, b, pair[a], pair[b]
 
 
-def regress_im_sess(df_y, df_x, rois=None, x='session', y='Diff', regressor='Diff', roi_col='roi', subject_col='sn', coef='Intercept'):
+def regress_im_sess(df_y, df_x, rois=None, x='session', y='Diff', regressor='Diff', roi_col='roi', subject_col='sn', coef='Intercept', alternative='two-sided'):
     """Across-subject OLS of ``y`` on ``regressor``, one fit per ROI / ``x`` level.
 
     Fits ``y ~ regressor`` over subjects within each ROI and session and reports
@@ -773,12 +773,16 @@ def regress_im_sess(df_y, df_x, rois=None, x='session', y='Diff', regressor='Dif
         Column identifying the subject (default ``'sn'``).
     coef : {'Intercept', 'slope'}, optional
         Term to report (default ``'Intercept'``).
+    alternative : {'two-sided', 'less', 'greater'}, optional
+        Alternative hypothesis of the t-test on ``coef`` against 0 (default
+        ``'two-sided'``); ``'less'`` tests ``coef < 0``. Only ``pval`` changes,
+        ``ci_low`` / ``ci_high`` stay the two-sided 95% interval.
 
     Returns
     -------
     pandas.DataFrame
         One row per ROI / ``x`` level, with columns ``coef``, ``se``, ``ci_low``,
-        ``ci_high`` (95%), ``tval``, ``pval``, ``n`` (subjects), ``r2``, plus the
+        ``ci_high`` (95%), ``tval``, ``pval``, ``dof``, ``n`` (subjects), ``r2``, plus the
         ``x`` column and, unless ``roi_col`` is None, ``roi_col`` (ordered as ``rois``).
     """
     import statsmodels.formula.api as smf   # heavy; only this helper needs it
@@ -808,13 +812,24 @@ def regress_im_sess(df_y, df_x, rois=None, x='session', y='Diff', regressor='Dif
 
             res    = smf.ols('_y ~ _x', data=data_level).fit()
             lo, hi = res.conf_int().loc[term]
+            tval   = res.tvalues[term]
+            dof    = res.df_resid
+            if alternative == 'two-sided':
+                pval = res.pvalues[term]
+            elif alternative == 'less':
+                pval = scipy.stats.t.cdf(tval, dof)
+            elif alternative == 'greater':
+                pval = scipy.stats.t.sf(tval, dof)
+            else:
+                raise ValueError(f"alternative must be 'two-sided', 'less' or 'greater', got {alternative!r}")
             row = {x        : level,
                    'coef'   : res.params[term],
                    'se'     : res.bse[term],
                    'ci_low' : lo,
                    'ci_high': hi,
-                   'tval'   : res.tvalues[term],
-                   'pval'   : res.pvalues[term],
+                   'tval'   : tval,
+                   'pval'   : pval,
+                   'dof'    : int(dof),
                    'n'      : int(res.nobs),
                    'r2'     : res.rsquared}
             rows.append(row if roi_col is None else {roi_col: roi, **row})

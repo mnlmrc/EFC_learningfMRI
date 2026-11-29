@@ -601,6 +601,85 @@ def plot_force_pattern(fig, axs, df, chords=None, x='finger', y='force_raw', ord
             ax.axhline(0 if add_zero is True else add_zero, lw=.8, color='k', ls=':')
 
 
+def plot_trajectory(fig, axs, df, chords=None, x='sample', y='force', hue='session', hue_order=None,
+                    palette=None, color=None, chord_col='chordID', scaled=False, legend=True, **kwargs):
+    """One panel per chord: the finger-concatenated, time-normalised force trajectory.
+
+    Mirrors :func:`plot_force_pattern` with the trajectory vector on the x axis: the
+    normalised movement of the thumb, then of the index, and so on, as one line, the
+    same vector the analyses work on. One line per ``hue`` level (sessions by default).
+
+    `df` is the long trajectory table from :func:`behaviour.trajectory_long`; the
+    shading is the s.e.m. across the rows averaged at each sample (trials, for one
+    participant).
+
+    Args:
+        df:        long trajectory table.
+        chords:    chords to draw, one panel each; defaults to every chord in df.
+        chord_col: column holding the chord identity (default 'chordID').
+        scaled:    the force was divided by its final level (behaviour.scale_by_final):
+                   draw the instructed fingers' final level (+-1) instead of the
+                   baseline area and target force in N.
+    """
+    kws = dict(errorbar='se', lw=1.2) | kwargs
+
+    axs       = np.atleast_1d(np.asarray(axs, dtype=object)).ravel()
+    chords    = sorted(df[chord_col].unique()) if chords is None else chords
+    n_fingers = len(gl.fingers)
+    n_points  = df[x].nunique() // n_fingers
+    edges     = np.arange(1, n_fingers) * n_points                  # first sample of each finger after the thumb
+    centres   = (np.arange(n_fingers) + .5) * n_points
+
+    for c, chord in enumerate(chords):
+        ax     = axs[c]
+        df_c   = df[df[chord_col] == chord]
+
+        sb.lineplot(data        = df_c,
+                    ax          = ax,
+                    x           = x,
+                    y           = y,
+                    hue         = hue,
+                    hue_order   = hue_order,
+                    palette     = palette,
+                    color       = color,
+                    legend      = legend and c == len(chords) - 1,
+                    **kws)
+
+        for edge in edges:
+            ax.axvline(edge, color='k', lw=.6)
+        ax.set_xticks(centres, gl.fingers, rotation=90)
+        ax.tick_params(axis='x', length=0)
+
+        # the chord set is fixed within a participant, so it can go in the title
+        title = str(chord)
+        if 'chord' in df_c.columns and df_c['chord'].nunique() == 1:
+            chord_set = df_c['chord'].iloc[0]
+            title     = f'{chord} ({chord_set})'
+        ax.set_title(title)
+        ax.set_xlabel(None)
+        ax.set_ylabel(None)
+
+        if scaled:
+            ax.axhline(0, color='k', lw=.8, ls=':')
+            ax.axhline(1, color='k', lw=.8, ls=':')
+            ax.axhline(-1, color='k', lw=.8, ls=':')
+        else:
+            ax.axhspan(-gl.fthresh, gl.fthresh, color='grey', alpha=0.2, lw=0)
+            ax.axhline(gl.ftarget, color='k', lw=.8, ls=':')
+            ax.axhline(-gl.ftarget, color='k', lw=.8, ls=':')
+
+        first_col = ax.get_subplotspec().is_first_col() if ax.get_subplotspec() is not None else c == 0
+        if not first_col:
+            sb.despine(ax=ax, left=True)
+            ax.tick_params(left=False, labelleft=False)
+        else:
+            sb.despine(ax=ax)
+
+    if legend:
+        last_ax = axs[len(chords) - 1]
+        sb.move_legend(last_ax, loc='center left', bbox_to_anchor=(1, .5), frameon=False)
+
+
 def plot_behav(fig, ax, df, metric='ET', ylim=[0, 2.5], melt=False, id_vars=None, value_vars=None, var_name=None,
                ylabel=None, title=None):
     """

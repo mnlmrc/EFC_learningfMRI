@@ -1,9 +1,11 @@
 import argparse
 import EFC_learningfMRI.globals as gl
+import EFC_learningfMRI.util as util
 import os
 import pandas as pd
 import numpy as np
 import warnings
+from scipy.stats import rankdata, kendalltau
 
 from EFC_learningfMRI.util import lowpass_fir, get_trained_and_untrained, make_cond_vec, session_index
 
@@ -221,17 +223,755 @@ def analyse_trial(F, chordID, n_ord=4, cutoff=5, fsample=gl.fsample['force']):
         'RT'           : RT,
         'F_avg'        : F_avg,
         'F_abs_avg'    : F_abs_avg,
-        'F_der_abs_avg': F_der_abs_avg
+        'F_der_abs_avg': F_der_abs_avg,
+        'RT_samples'   : RT_samples,
+        'ET_samples'   : ET_samples,
     }
 
     return trial_dict
+
+
+def scale_by_final(F, chordID, stop):
+    """Divide the force of one trial by its level at the end of the movement.
+
+    Each instructed finger is divided by its own final |force|, so it ends at +1
+    (extension) or -1 (flexion) whatever the force it was held at. The uninstructed
+    fingers end near zero, so dividing them by their own final force would blow them
+    up; they are divided by the mean final |force| of the instructed fingers instead,
+    i.e. expressed relative to the force the chord was produced with.
+
+    Args:
+        F:       (timepoints, fingers) force of one trial.
+        chordID: chord code, one digit per finger (1 extension, 2 flexion, 9 none).
+        stop:    last sample of the movement (ET), where the final force is read.
+
+    Returns:
+        (timepoints, fingers) scaled force.
+    """
+    final      = np.abs(F[stop])                                       # |force| of each finger at ET
+    digits     = list(str(chordID))
+    instructed = np.array([d != '9' for d in digits])
+
+    chord_gain = final[instructed].mean()
+    scale      = np.full(F.shape[1], chord_gain)
+    scale[instructed] = final[instructed]
+
+    F_scaled = F / scale
+
+    return F_scaled
+
+
+def time_normalise(F, start, stop, n_points=100, method='time'):
+    """Resample the movement window of one trial onto a common 0-1 axis.
+
+    method='time': the axis is time. All fingers are warped by the same linear map,
+    so the lags between fingers are kept as fractions of the movement: a finger that
+    starts at 40% of the movement stays at 40% however fast the trial was. Removes a
+    uniform speed-up only.
+
+    method='path': the axis is the distance travelled along the path the five forces
+    trace (cumulative Euclidean length, divided by the total). Removes any change in
+    speed, uniform or not -- a pause adds no length and drops out -- and keeps only the
+    path's geometry: fingers moved one after another trace an L, fingers moved together
+    a diagonal.
+
+    Args:
+        F:        (timepoints, fingers) force of one trial.
+        start:    first sample of the movement (RT).
+        stop:     last sample of the movement (ET), included.
+        n_points: samples of the normalised trajectory.
+        method:   'time' or 'path'.
+
+    Returns:
+        (n_points * fingers,) vector, finger-major: the n_points of the thumb first,
+        then the index, and so on.
+    """
+    segment   = F[start:stop + 1]
+    n_samples = segment.shape[0]
+    n_fingers = segment.shape[1]
+    t_new     = np.linspace(0, 1, n_points)
+
+    if method == 'time':
+        t_old = np.linspace(0, 1, n_samples)
+    elif method == 'path':
+        steps    = np.diff(segment, axis=0)
+        step_len = np.linalg.norm(steps, axis=1)
+        s        = np.concatenate([[0], np.cumsum(step_len)])
+        t_old    = s / s[-1]
+        # np.interp needs a strictly increasing axis: drop samples where the force did not move
+        moved    = np.concatenate([[True], step_len > 0])
+        t_old    = t_old[moved]
+        segment  = segment[moved]
+    else:
+        raise ValueError(f"method must be 'time' or 'path', got {method!r}")
+
+    resampled = np.empty((n_points, n_fingers))
+    for f in range(n_fingers):
+        resampled[:, f] = np.interp(t_new, t_old, segment[:, f])
+
+    by_finger = resampled.T                  # (fingers, n_points)
+    vector    = by_finger.reshape(-1)        # finger-major concatenation
+
+    return vector
+
+
+def session_trajectories(sn, session, method='time', scale=True, n_points=100, cutoff=15, n_ord=4, fsample=gl.fsample['force']):
+    """Normalised force trajectory of every trial of one participant x session.
+
+    The movement window (RT to ET) is found exactly as in :func:`analyse_trial`, on
+    the 5 Hz filtered force, so it matches the ET in the behaviour tables. The
+    trajectory itself is cut from the signed force filtered at ``cutoff``: a higher
+    cutoff than 5 Hz keeps the lags between fingers in the short trials of late
+    sessions from being smoothed away.
+
+    Failed trials (trialPoint 0) get a row of NaN, so every block keeps all its trials.
+
+    Args:
+        sn:       participant number.
+        session:  day of the experiment (folder day<session>).
+        method:   'time' or 'path', see :func:`time_normalise`.
+        scale:    divide the force by its final level first, see :func:`scale_by_final`.
+                  Done before the resampling, so with method='path' every instructed
+                  finger contributes the same distance to the path.
+        n_points: samples per finger of the normalised trajectory.
+        cutoff:   low-pass cutoff (Hz) of the force the trajectory is cut from.
+        n_ord:    filter order, as in :func:`analyse_trial`.
+        fsample:  force sampling rate.
+
+    Returns:
+        (X, info): ``X`` is (trials, n_points * 5), finger-major (see
+        :func:`time_normalise`), rows in block x trial order; ``info`` has one row per
+        trial with its descriptors, RT and ET.
+    """
+    path     = os.path.join(gl.baseDir, gl.behavDir, f'day{session}')
+    ch_idx   = np.array(gl.diffCols)
+    n_cols   = n_points * len(gl.fingers)
+
+    dat_path = os.path.join(path, f'efc4_{sn}.dat')
+    dat      = pd.read_csv(dat_path, sep='\t')
+    assert dat.subNum.unique() == sn
+
+    chords   = util.get_trained_and_untrained(sn)
+    trained  = chords[:4]
+
+    BN = _find_blocks(path, prefix=f'efc4_{sn}')
+
+    X    = []
+    rows = []
+    for bn in BN:
+
+        dat_bn = dat[dat.BN == bn]
+
+        mov_name = f'efc4_{sn}_{int(bn):02d}.mov'
+        mov_path = os.path.join(path, mov_name)
+        mov      = load_mov(mov_path)
+        in_trial = (mov[:, 1] == gl.wait_exec) | (mov[:, 1] == gl.wait_exec - 1)
+        mov      = mov[in_trial]
+
+        TN = np.unique(mov[:, 0])
+        assert TN.size == len(dat_bn)
+
+        print(f'Trajectories... subj{sn}, session {session}, block {bn}, {TN.size} trials found...')
+
+        prev_chordID = None
+        for tn in TN:
+
+            mov_tn  = mov[mov[:, 0] == tn]
+            F_volts = mov_tn[:, ch_idx]
+            F       = F_volts * gl.fGain
+
+            dat_records = dat_bn[dat_bn.TN == tn].to_dict('records')
+            dat_row     = dat_records[0]
+
+            trial_dict = analyse_trial(F, dat_row['chordID'], n_ord=n_ord, fsample=fsample)
+
+            if trial_dict['trialPoint'] == 1:
+                start  = trial_dict['RT_samples']
+                stop   = trial_dict['ET_samples']
+                F_filt = util.lowpass_fir(F, n_ord=n_ord, cutoff=cutoff, fsample=fsample, axis=0)
+                if scale:
+                    F_filt = scale_by_final(F_filt, dat_row['chordID'], stop)
+                x      = time_normalise(F_filt, start, stop, n_points=n_points, method=method)
+            else:
+                x      = np.full(n_cols, np.nan)
+
+            X.append(x)
+
+            is_repetition = prev_chordID is not None and prev_chordID == dat_row['chordID']
+            is_trained    = str(dat_row['chordID']) in trained
+
+            rows.append({
+                'subNum'    : dat_row['subNum'],
+                'session'   : session,
+                'BN'        : dat_row['BN'],
+                'TN'        : dat_row['TN'],
+                'Repetition': 2 if is_repetition else 1,
+                'chordID'   : dat_row['chordID'],
+                'chord'     : 'trained' if is_trained else 'untrained',
+                'trialPoint': trial_dict['trialPoint'],
+                'RT'        : trial_dict['RT'],
+                'ET'        : trial_dict['ET'],
+            })
+
+            prev_chordID = dat_row['chordID']
+
+    X    = np.vstack(X)
+    info = pd.DataFrame(rows)
+
+    return X, info
+
+
+def load_trajectory(sn, method='time'):
+    """Read back the trajectories scripts/trajectory.py wrote for one participant.
+
+    Args:
+        sn:     participant number.
+        method: 'time' or 'path', which normalisation to load.
+
+    Returns:
+        (X, info): the (trials, n_points * 5) matrix and its row descriptors.
+    """
+    path      = os.path.join(gl.baseDir, gl.behavDir, 'trajectory', f'subj{sn}')
+    traj_name = f'force_trajectory.{method}.npy'
+    traj_path = os.path.join(path, traj_name)
+    info_path = os.path.join(path, 'force_trajectory.tsv')
+
+    X    = np.load(traj_path)
+    info = pd.read_csv(info_path, sep='\t')
+
+    return X, info
+
+
+def trajectory_patterns(X, info, sessions=None):
+    """Trajectory patterns of one participant, laid out like the ROI betas.
+
+    The counterpart of :func:`force_patterns` for the normalised trajectories: the
+    successful trials of each chord are averaged within a block, so every block gives
+    one pattern per chord, and the trajectory samples take the place of the voxels.
+    Chords are relabelled 0-7 with this participant's trained chords first, and the
+    conditions are ``'session,chord'`` strings, so :func:`G_matrix.calc_G` returns a
+    24x24 G with the same rows in the same order as the across-session ROI Gs.
+
+    The behavioural days are numbered by their position in ``sessions`` (4 -> 1,
+    10 -> 2, 24 -> 3 for the default days), i.e. each one takes the slot of the scan
+    it follows.
+
+    Args:
+        X:        (trials, n_points * 5) from :func:`load_trajectory`.
+        info:     its row descriptors.
+        sessions: days to keep, in order; defaults to every day in ``info``.
+
+    Returns:
+        (data, cond_vec, part_vec): ``data`` is (blocks x chords, n_points * 5),
+        ``cond_vec`` the condition strings and ``part_vec`` the block numbers, made
+        unique across sessions (BN restarts at 1 every day).
+    """
+    sessions = sorted(info.session.unique()) if sessions is None else list(sessions)
+    sn       = info.subNum.iloc[0]
+
+    keep     = (info.trialPoint == 1) & info.session.isin(sessions)
+    keep     = keep.to_numpy()
+    X_ok     = X[keep]
+    info_ok  = info[keep].reset_index(drop=True)
+
+    sample_cols = list(range(X.shape[1]))
+    df          = pd.DataFrame(X_ok, columns=sample_cols)
+    df['session'] = info_ok.session
+    df['BN']      = info_ok.BN
+    df['chordID'] = info_ok.chordID
+
+    # one pattern per block x chord: the mean of its successful trials
+    df = df.groupby(['session', 'BN', 'chordID'], as_index=False)[sample_cols].mean()
+
+    data = df[sample_cols].to_numpy()
+
+    chords   = util.get_trained_and_untrained(sn)
+    chords   = np.asarray(chords, dtype=int)
+    slot_of  = {chord: i for i, chord in enumerate(chords)}
+    index_of = {session: i + 1 for i, session in enumerate(sessions)}
+
+    sess_idx = df.session.map(index_of)
+    slot     = df.chordID.astype(int).map(slot_of)
+    cond_vec = util.make_cond_vec(sess_idx, slot)
+    part_vec = sess_idx * 100 + df.BN
+    part_vec = part_vec.to_numpy()
+
+    return data, cond_vec, part_vec
+
+
+def trajectory_long(X, info, success_only=True):
+    """Trajectory matrix -> long table, one row per trial x finger x time point.
+
+    Args:
+        X:            (trials, n_points * 5) from :func:`session_trajectories`,
+                      finger-major.
+        info:         its row descriptors.
+        success_only: drop the failed trials (their rows are NaN anyway).
+
+    Returns:
+        DataFrame with the columns of ``info`` plus ``finger``, ``time`` (0-1,
+        fraction of the movement), ``sample`` (column of ``X``: position in the
+        finger-concatenated vector) and ``force``.
+    """
+    n_trials  = X.shape[0]
+    n_fingers = len(gl.fingers)
+    n_points  = X.shape[1] // n_fingers
+
+    X_3d      = X.reshape(n_trials, n_fingers, n_points)          # trial x finger x time
+    force     = X_3d.reshape(-1)
+
+    t_axis    = np.linspace(0, 1, n_points)
+    trial_idx = np.repeat(np.arange(n_trials), n_fingers * n_points)
+    finger_tr = np.repeat(gl.fingers, n_points)                    # finger labels of one trial
+    finger    = np.tile(finger_tr, n_trials)
+    time      = np.tile(t_axis, n_trials * n_fingers)
+    sample_tr = np.arange(n_fingers * n_points)                    # column of X, i.e. position in the concatenated vector
+    sample    = np.tile(sample_tr, n_trials)
+
+    df = info.iloc[trial_idx].reset_index(drop=True)
+    df['finger'] = finger
+    df['time']   = time
+    df['sample'] = sample
+    df['force']  = force
+
+    if success_only:
+        df = df[df.trialPoint == 1].reset_index(drop=True)
+
+    return df
+
+
+def _first_crossing(y, t_axis, level):
+    """First time at which y reaches level, linearly interpolated between samples."""
+    above = np.flatnonzero(y >= level)
+    k     = above[0]
+    if k == 0:
+        return t_axis[0]
+
+    frac = (level - y[k - 1]) / (y[k] - y[k - 1])
+    dt   = t_axis[k] - t_axis[k - 1]
+
+    return t_axis[k - 1] + frac * dt
+
+
+def crossing_times(X, info, level=0.5):
+    """When each instructed finger reaches a fraction of its final force, trial by trial.
+
+    Needs trajectories scaled by :func:`scale_by_final`, where every instructed finger
+    ends at +-1. The crossing is taken in the finger's own direction (the sign of its
+    final force), so a brief move the wrong way does not count.
+
+    The order of the crossings cannot be changed by any speed-up, uniform or not, since
+    both normalisations are monotone re-mappings of the trial's time: the ranks are the
+    same for the 'time' and 'path' matrices, only the spacing differs. Uninstructed
+    fingers have no final level to reach and are left NaN.
+
+    Args:
+        X:     (trials, n_points * 5), finger-major, scaled.
+        info:  its row descriptors.
+        level: fraction of the final force that defines the crossing.
+
+    Returns:
+        One row per successful trial: the columns of ``info``; ``t_<finger>``, the
+        crossing time (0-1 along the normalised axis); ``rank_<finger>``, its rank among
+        the instructed fingers (1 = first, ties averaged); ``spread`` and ``range``, the
+        SD and range of the instructed fingers' crossing times (0 = all together).
+    """
+    n_fingers = len(gl.fingers)
+    n_points  = X.shape[1] // n_fingers
+    t_axis    = np.linspace(0, 1, n_points)
+
+    rows = []
+    for i in range(X.shape[0]):
+
+        row_info = info.iloc[i].to_dict()
+        if row_info['trialPoint'] != 1:
+            continue
+
+        x          = X[i].reshape(n_fingers, n_points)
+        digits     = list(str(row_info['chordID']))
+        instructed = np.array([d != '9' for d in digits])
+
+        times = np.full(n_fingers, np.nan)
+        for f in np.flatnonzero(instructed):
+            direction = np.sign(x[f, -1])                      # +1 extension, -1 flexion: ends at +-1
+            y         = x[f] * direction
+            times[f]  = _first_crossing(y, t_axis, level)
+
+        t_instr = times[instructed]
+        ranks   = np.full(n_fingers, np.nan)
+        ranks[instructed] = rankdata(t_instr)
+
+        row = dict(row_info)
+        for f, finger in enumerate(gl.fingers):
+            row[f't_{finger}']    = times[f]
+            row[f'rank_{finger}'] = ranks[f]
+        row['spread'] = t_instr.std()
+        row['range']  = t_instr.max() - t_instr.min()
+        rows.append(row)
+
+    return pd.DataFrame(rows)
+
+
+def kendall_w(ranks):
+    """Kendall's coefficient of concordance of (raters, items) ranks.
+
+    1 when every trial ranks the fingers the same way, ~0 when the order changes at
+    random from trial to trial. No tie correction.
+    """
+    m, n  = ranks.shape
+    R     = ranks.sum(axis=0)
+    S     = ((R - R.mean()) ** 2).sum()
+    W     = 12 * S / (m ** 2 * (n ** 3 - n))
+    return W
+
+
+def kendall_w_null(ranks, n_perm=1000, rng=None):
+    """Mean Kendall's W when the ranks are shuffled within each trial.
+
+    The chance level of :func:`kendall_w` for this number of trials (about 1/m with
+    m trials, so it differs between cells with different numbers of successful trials).
+    """
+    rng      = np.random.default_rng(rng)
+    stacked  = np.broadcast_to(ranks, (n_perm, *ranks.shape))
+    shuffled = rng.permuted(stacked, axis=2)                    # independent shuffle of every trial
+
+    W = [kendall_w(r) for r in shuffled]
+    return np.mean(W)
+
+
+def _mean_ranks(df, rank_cols):
+    """Mean rank of each finger across the trials of df (NaN if df is empty)."""
+    ranks = df[rank_cols].to_numpy()
+    if ranks.shape[0] == 0:
+        return np.full(len(rank_cols), np.nan)
+    return ranks.mean(axis=0)
+
+
+def _tau(a, b):
+    """Kendall's tau between two mean-rank vectors, NaN when either is missing or constant."""
+    if np.isnan(a).any() or np.isnan(b).any():
+        return np.nan
+    res = kendalltau(a, b)
+    return res.statistic
+
+
+def _mean_valid(values):
+    """Mean of the non-NaN values, NaN if there are none."""
+    values = np.asarray(values, dtype=float)
+    valid  = values[~np.isnan(values)]
+    if valid.size == 0:
+        return np.nan
+    return valid.mean()
+
+
+def order_within_session(cross, n_perm=1000, seed=0):
+    """Finger order consistency within each participant x chord x session.
+
+    Args:
+        cross:  the table from :func:`crossing_times` (may hold several participants,
+                and a ``method`` column).
+        n_perm: permutations for the chance level of W.
+        seed:   seed of the permutations.
+
+    Returns:
+        One row per participant (x method) x chord x session: ``W`` (agreement of the
+        trials on the order), ``W_null`` (its chance level), ``W_excess`` (W - W_null),
+        ``tau_split`` (Kendall's tau between the mean ranks of odd and even blocks),
+        ``spread`` and ``range`` (mean over trials) and ``n_trials``.
+    """
+    rng  = np.random.default_rng(seed)
+    keys = [k for k in ['subNum', 'method', 'chord', 'chordID', 'session'] if k in cross.columns]
+
+    rows = []
+    for key, df in cross.groupby(keys, observed=True):
+
+        digits    = list(str(df['chordID'].iloc[0]))
+        rank_cols = [f'rank_{finger}' for finger, d in zip(gl.fingers, digits) if d != '9']
+        ranks     = df[rank_cols].to_numpy()
+
+        odd       = df[df.BN % 2 == 1]
+        even      = df[df.BN % 2 == 0]
+        ranks_odd = _mean_ranks(odd, rank_cols)
+        ranks_evn = _mean_ranks(even, rank_cols)
+
+        W      = kendall_w(ranks)
+        W_null = kendall_w_null(ranks, n_perm=n_perm, rng=rng)
+
+        rows.append({**dict(zip(keys, key)),
+                     'W'        : W,
+                     'W_null'   : W_null,
+                     'W_excess' : W - W_null,
+                     'tau_split': _tau(ranks_odd, ranks_evn),
+                     'spread'   : df['spread'].mean(),
+                     'range'    : df['range'].mean(),
+                     'n_trials' : len(df),
+                     })
+
+    return pd.DataFrame(rows)
+
+
+def order_across_sessions(cross, sessions):
+    """Whether the finger order of a chord is the same in two sessions.
+
+    Cross-validated so that it matches the within-session reference: Kendall's tau
+    between the mean ranks of the odd blocks of one session and the even blocks of the
+    other (and vice versa, averaged). ``tau_ref`` is the mean split-half tau (odd vs
+    even blocks) of the two sessions, i.e. the agreement to expect if the order did not
+    change, computed from the same amount of data.
+
+    Args:
+        cross:    the table from :func:`crossing_times`.
+        sessions: sessions to pair, in order.
+
+    Returns:
+        One row per participant (x method) x chord x session pair: ``tau``, ``tau_ref``.
+    """
+    keys = [k for k in ['subNum', 'method', 'chord', 'chordID'] if k in cross.columns]
+
+    rows = []
+    for key, df in cross.groupby(keys, observed=True):
+
+        digits    = list(str(df['chordID'].iloc[0]))
+        rank_cols = [f'rank_{finger}' for finger, d in zip(gl.fingers, digits) if d != '9']
+
+        # mean ranks per session x half (odd / even blocks)
+        halves = {}
+        for session in sessions:
+            df_s = df[df.session == session]
+            odd  = df_s[df_s.BN % 2 == 1]
+            even = df_s[df_s.BN % 2 == 0]
+            halves[session] = (_mean_ranks(odd, rank_cols), _mean_ranks(even, rank_cols))
+
+        for i, sess_a in enumerate(sessions):
+            for sess_b in sessions[i + 1:]:
+                odd_a, even_a = halves[sess_a]
+                odd_b, even_b = halves[sess_b]
+
+                tau_1   = _tau(odd_a, even_b)
+                tau_2   = _tau(even_a, odd_b)
+                tau     = _mean_valid([tau_1, tau_2])
+
+                split_a = _tau(odd_a, even_a)
+                split_b = _tau(odd_b, even_b)
+                tau_ref = _mean_valid([split_a, split_b])
+
+                rows.append({**dict(zip(keys, key)),
+                             'sess_pair': f'{sess_a}-{sess_b}',
+                             'tau'      : tau,
+                             'tau_ref'  : tau_ref,
+                             })
+
+    return pd.DataFrame(rows)
+
+
+def crossing_means(cross):
+    """Mean crossing time of each instructed finger, per participant x chord x session.
+
+    Long format, ready for a per-chord plot with the fingers as hue: shows which
+    fingers move earlier or later from one session to the next, i.e. how the order
+    changes (fingers converging, one finger overtaking another).
+
+    Args:
+        cross: the table from :func:`crossing_times` (several participants, and a
+               ``method`` column, allowed).
+
+    Returns:
+        One row per participant (x method) x chordID x session x instructed finger:
+        ``chord`` (trained/untrained), ``finger`` and ``t``, the mean crossing time.
+    """
+    keys   = [k for k in ['subNum', 'method', 'chord', 'chordID', 'session'] if k in cross.columns]
+    t_cols = [f't_{finger}' for finger in gl.fingers]
+
+    long = cross.melt(id_vars=keys, value_vars=t_cols, var_name='finger', value_name='t')
+    long = long.dropna(subset=['t'])                                    # uninstructed fingers
+    long['finger'] = long['finger'].str.removeprefix('t_')
+
+    means = long.groupby(keys + ['finger'], as_index=False)['t'].mean()
+    return means
+
+
+# phases of the movement, in the order they happen
+PHASES = ['lead-in', 'span', 'tail']
+
+
+def movement_phases(cross, ref_session=4):
+    """Split each trial's movement into lead-in, finger span and tail, in ms.
+
+    Only meaningful for the 'time' normalisation, where the crossing times are fractions
+    of the movement time (RT to ET); 'path' rows are ignored. Per trial:
+
+      - ``lead-in``: RT (first finger leaves the baseline) to the first finger at the
+        crossing level;
+      - ``span``: first to last finger at the crossing level (the sequence itself);
+      - ``tail``: last finger at the crossing level to ET (all fingers on target);
+      - ``movement``: the whole RT to ET.
+
+    If practice only compressed the chord, every phase would shrink by the same factor:
+    ``relative`` (the duration divided by the participant's value on ``ref_session``)
+    would be the same for all phases.
+
+    Args:
+        cross:       the table from :func:`crossing_times`.
+        ref_session: session the durations are expressed relative to.
+
+    Returns:
+        One row per participant x chord set x session x phase: ``duration`` (median
+        over trials, ms) and ``relative``.
+    """
+    if 'method' in cross.columns:
+        cross = cross[cross.method == 'time']
+
+    t_cols = [f't_{finger}' for finger in gl.fingers]
+    T      = cross[t_cols].to_numpy()
+    first  = np.nanmin(T, axis=1)
+    last   = np.nanmax(T, axis=1)
+    ET_ms  = cross['ET'].to_numpy() * 1000
+
+    trials = cross[['subNum', 'chord', 'session']].copy()
+    trials['lead-in']  = first * ET_ms
+    trials['span']     = (last - first) * ET_ms
+    trials['tail']     = (1 - last) * ET_ms
+    trials['movement'] = ET_ms
+
+    phases = PHASES + ['movement']
+    long   = trials.melt(id_vars=['subNum', 'chord', 'session'], value_vars=phases, var_name='phase', value_name='duration')
+    median = long.groupby(['subNum', 'chord', 'session', 'phase'], as_index=False)['duration'].median()
+
+    ref = median[median.session == ref_session]
+    ref = ref.rename(columns={'duration': 'duration_ref'})
+    ref = ref.drop(columns='session')
+
+    # a reference of 0 (lead-in: the first finger is often already past the level at
+    # RT, which is detected on the 5 Hz signal) has no ratio
+    ref['duration_ref'] = ref['duration_ref'].where(ref['duration_ref'] > 0)
+
+    median = median.merge(ref, on=['subNum', 'chord', 'phase'], how='left')
+    median['relative'] = median['duration'] / median['duration_ref']
+    median = median.drop(columns='duration_ref')
+    return median
+
+
+def order_between_participants(cross, n_perm=1000, seed=0):
+    """Whether participants move the fingers of a chord in the same order.
+
+    Kendall's W across participants of each participant's mean ranks, per chordID x
+    session: high when everybody uses the same order, at chance when each participant
+    has their own. The trained/untrained label differs between participants, so all
+    participants are pooled per chordID. Uses the 'time' rows only (the ranks are the
+    same in both normalisations).
+
+    Args:
+        cross:  the table from :func:`crossing_times`.
+        n_perm: permutations for the chance level of W.
+        seed:   seed of the permutations.
+
+    Returns:
+        One row per chordID x session: ``W``, ``W_null``, ``order`` (the instructed
+        fingers sorted by their group-mean rank, first to last) and ``n_participants``.
+    """
+    if 'method' in cross.columns:
+        cross = cross[cross.method == 'time']
+
+    rng = np.random.default_rng(seed)
+
+    rows = []
+    for (chordID, session), df in cross.groupby(['chordID', 'session']):
+
+        digits     = list(str(chordID))
+        fingers    = [finger for finger, d in zip(gl.fingers, digits) if d != '9']
+        rank_cols  = [f'rank_{finger}' for finger in fingers]
+
+        mean_ranks = df.groupby('subNum')[rank_cols].mean()
+        ranks      = rankdata(mean_ranks.to_numpy(), axis=1)            # each participant's order
+
+        group_rank = ranks.mean(axis=0)
+        sort_idx   = np.argsort(group_rank)
+        order      = [fingers[i] for i in sort_idx]
+
+        rows.append({'chordID'       : chordID,
+                     'session'       : session,
+                     'W'             : kendall_w(ranks),
+                     'W_null'        : kendall_w_null(ranks, n_perm=n_perm, rng=rng),
+                     'order'         : ' > '.join(order),
+                     'n_participants': ranks.shape[0],
+                     })
+
+    return pd.DataFrame(rows)
+
+
+def order_between_participants_tau(cross):
+    """Whether a participant's finger order matches the other participants', cross-validated.
+
+    The between-participant twin of :func:`order_across_sessions`. For a participant i
+    and every other participant j, Kendall's tau between the mean ranks of i's odd
+    blocks and j's even blocks, and of i's even and j's odd blocks (averaged), then
+    averaged over j: ``tau_between``. The reference, ``tau_ref``, is i's own split-half
+    tau (odd vs even blocks), computed from the same amount of data: the agreement to
+    expect if everybody used i's order.
+
+    Unlike W across participants (:func:`order_between_participants`), this separates
+    participants using different orders (``tau_diff`` = ``tau_between`` - ``tau_ref``
+    below 0) from each participant's order becoming noisier (``tau_ref`` dropping), and
+    gives one value per participant to test. Every pair of participants enters the
+    values of both, so the participants' values are not fully independent.
+
+    Uses the 'time' rows only (the ranks are the same in both normalisations).
+
+    Args:
+        cross: the table from :func:`crossing_times`.
+
+    Returns:
+        One row per participant x chordID x session: ``chord`` (trained/untrained),
+        ``tau_between``, ``tau_ref`` and ``tau_diff``.
+    """
+    if 'method' in cross.columns:
+        cross = cross[cross.method == 'time']
+
+    rows = []
+    for (chordID, session), df in cross.groupby(['chordID', 'session']):
+
+        digits    = list(str(chordID))
+        rank_cols = [f'rank_{finger}' for finger, d in zip(gl.fingers, digits) if d != '9']
+
+        # mean ranks per participant x half (odd / even blocks)
+        halves = {}
+        chord  = {}
+        for sn, df_sn in df.groupby('subNum'):
+            odd        = df_sn[df_sn.BN % 2 == 1]
+            even       = df_sn[df_sn.BN % 2 == 0]
+            halves[sn] = (_mean_ranks(odd, rank_cols), _mean_ranks(even, rank_cols))
+            chord[sn]  = df_sn['chord'].iloc[0]
+
+        for sn_i, (odd_i, even_i) in halves.items():
+
+            tau_pairs = []
+            for sn_j, (odd_j, even_j) in halves.items():
+                if sn_j == sn_i:
+                    continue
+                tau_1 = _tau(odd_i, even_j)
+                tau_2 = _tau(even_i, odd_j)
+                tau_pairs.append(_mean_valid([tau_1, tau_2]))
+
+            tau_between = _mean_valid(tau_pairs)
+            tau_ref     = _tau(odd_i, even_i)
+
+            rows.append({'subNum'     : sn_i,
+                         'chord'      : chord[sn_i],
+                         'chordID'    : chordID,
+                         'session'    : session,
+                         'tau_between': tau_between,
+                         'tau_ref'    : tau_ref,
+                         'tau_diff'   : tau_between - tau_ref,
+                         })
+
+    return pd.DataFrame(rows)
 
 
 def analyse_session(sn, session):
     """Trial-wise metrics for one participant x session (writes efc4_<sn>_single_trial.tsv)."""
 
     # path to behavioural data
-    path   = os.path.join(gl.baseDir, 'behavioural', f'day{session}')
+    path   = os.path.join(gl.baseDir, gl.behavDir, f'day{session}')
 
     # force channels
     ch_idx = np.array(gl.diffCols)

@@ -157,7 +157,7 @@ def make_force_distance_dataframe(force_metric=('raw', 'abs', 'der'), sns=gl.par
 
             print(f'doing participant {sn}, session {sess}, force {metric}...')
 
-            G = np.load(os.path.join(gl.baseDir, gl.pcmDir, f'subj{sn}', f'G_obs_raw.within_session.{sess}.force.{metric}.npy'))
+            G = np.load(os.path.join(gl.baseDir, gl.geomDir, f'subj{sn}', f'G_obs_raw.within_session.{sess}.force.{metric}.npy'))
             rows += G_matrix.G_rows(G, sn, force_metric=metric, session=sess)
 
     df = pd.DataFrame(rows)

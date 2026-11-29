@@ -183,6 +183,56 @@ def G_rows(G, sn, **labels):
     return rows
 
 
+def across_session_rows(G, sn, sessions=gl.sessions, **labels):
+    """One row per chord x session pair of an across-session G: the distance between
+    the chord's pattern in one session and its pattern in the other.
+
+    The matched-chord diagonal of each off-diagonal block of the (8 * n_sess) G. With a
+    cross-validated G it is 0 in expectation when the chord's pattern did not change.
+
+    ``distance_norm`` divides it by ``between_chord``, the mean distance between
+    different chords within the two sessions (all 8 chords, both sessions): how much a
+    chord changed relative to how different the chords are from each other. The
+    denominator is the same for the trained and untrained chords of a participant x
+    session pair, so the two sets are still compared on the same scale.
+
+    Args:
+        G:        (8 * n_sess, 8 * n_sess) G, session-major with the trained chords
+                  first in every session (the layout of :func:`calc_G` on the
+                  ``'session,chord'`` cond_vec).
+        sn:       participant number.
+        sessions: session label of each block of G, in order.
+        labels:   copied onto every row (e.g. ``method='time'``).
+    """
+    chords   = util.get_trained_and_untrained(sn)
+    n_chords = len(chords)
+    D        = pcm.G_to_dist(G)
+    off_diag = ~np.eye(n_chords, dtype=bool)
+
+    # mean distance between different chords within each session
+    within = []
+    for i in range(len(sessions)):
+        block = D[i * n_chords:(i + 1) * n_chords, i * n_chords:(i + 1) * n_chords]
+        within.append(block[off_diag].mean())
+
+    rows = []
+    for (i, sess_a), (j, sess_b) in itertools.combinations(enumerate(sessions), 2):
+        between_chord = (within[i] + within[j]) / 2
+        for slot in range(n_chords):
+            r = i * n_chords + slot
+            c = j * n_chords + slot
+            rows.append({'sn'           : sn,
+                         **labels,
+                         'sess_pair'    : f'{sess_a}-{sess_b}',
+                         'chord'        : 'trained' if slot < util.N_TRAINED else 'untrained',
+                         'chordID'      : chords[slot],
+                         'distance'     : D[r, c],
+                         'between_chord': between_chord,
+                         'distance_norm': D[r, c] / between_chord,
+                         })
+    return rows
+
+
 def add_group_reference(df, keys, ref_session=3, crossval=False):
     """Attach the reference-session group geometry.
 
