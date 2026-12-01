@@ -208,9 +208,9 @@ def make_rois_force_prediction_dataframe(glm      = 3,
     if rois is None:
         rois = gl.rois[atlas]
 
-    dist_neural = pd.read_csv(os.path.join(gl.baseDir, gl.pcmDir, f'dissimilarity.within_session.{atlas}.glm{glm}.tsv'), sep='\t')
+    dist_neural = pd.read_csv(os.path.join(gl.baseDir, gl.geomDir, f'dissimilarity.within_session.{atlas}.glm{glm}.tsv'), sep='\t')
     dist_neural = dist_neural[dist_neural.chord.isin(chords) & dist_neural.session.isin(gl.sessions)]
-    dist_force = pd.read_csv(os.path.join(gl.baseDir, gl.pcmDir, 'dissimilarity.within_session.force.tsv'), sep='\t')
+    dist_force = pd.read_csv(os.path.join(gl.baseDir, gl.geomDir, 'dissimilarity.within_session.force.tsv'), sep='\t')
     dist_force = dist_force[dist_force.force_metric.isin(force)]
     dist_force = dist_force.rename(columns={d: f'{d}_force' for d in distance})
 
@@ -227,7 +227,7 @@ def make_rois_force_prediction_dataframe(glm      = 3,
 
     df_pred = pd.concat(cells, ignore_index=True)
 
-    df_pred.to_csv(os.path.join(gl.baseDir, gl.pcmDir, f'dissimilarity_force_prediction.ref{ref_sess}.within_session.{atlas}.glm{glm}.tsv'), sep='\t', index=False)
+    df_pred.to_csv(os.path.join(gl.baseDir, gl.geomDir, f'dissimilarity_force_prediction.ref{ref_sess}.within_session.{atlas}.glm{glm}.tsv'), sep='\t', index=False)
 
     return df_pred
 
